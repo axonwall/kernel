@@ -1,0 +1,106 @@
+name: Build & Release Axonwall Kernels
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build-general:
+    name: Build General Hardened Kernel (Track 1)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Debian 13 kernel build deps
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bc bison flex dwarves libssl-dev libelf-dev debhelper dpkg-dev \
+            rsync cpio zstd xz-utils openssl tar curl ca-certificates sbsigntool kmod \
+            linux-config-6.12 python3 git
+      - name: Build Track 1 (.deb)
+        env:
+          AXONWALL_KERNEL_UKI_SIGNING_CERT: ${{ secrets.AXONWALL_KERNEL_UKI_SIGNING_CERT }}
+          AXONWALL_KERNEL_UKI_SIGNING_KEY: ${{ secrets.AXONWALL_KERNEL_UKI_SIGNING_KEY }}
+          AXONWALL_KERNEL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_KERNEL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ukikey="$(mktemp /tmp/uki.XXXXXX.key)"
+          relkey="$(mktemp /tmp/rel.XXXXXX.key)"
+          trap 'rm -f "$ukikey" "$relkey"' EXIT
+          printf '%s\n' "$AXONWALL_KERNEL_UKI_SIGNING_KEY" > "$ukikey"
+          printf '%s\n' "$AXONWALL_KERNEL_RELEASE_SIGNING_KEY" > "$relkey"
+          ./scripts/build-general-kernel.sh --uki-sign-cert keys/uki-signing/uki-signing.crt --uki-sign-key "$ukikey"
+          ./scripts/sign-artifacts.sh --dir output/general --key "$relkey"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track1-general
+          path: output/general/*
+          retention-days: 7
+
+  build-libvirt-uki:
+    name: Build EluvixOS Libvirt Edge UKI (Track 2)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install UKI build deps
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bc bison flex dwarves libssl-dev libelf-dev dpkg-dev \
+            cpio gzip xz-utils zstd openssl tar curl ca-certificates sbsigntool \
+            python3 git golang-go
+      - name: Build Track 2 (.efi + .deb)
+        env:
+          AXONWALL_KERNEL_UKI_SIGNING_KEY: ${{ secrets.AXONWALL_KERNEL_UKI_SIGNING_KEY }}
+          AXONWALL_KERNEL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_KERNEL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ukikey="$(mktemp /tmp/uki.XXXXXX.key)"
+          relkey="$(mktemp /tmp/rel.XXXXXX.key)"
+          trap 'rm -f "$ukikey" "$relkey"' EXIT
+          printf '%s\n' "$AXONWALL_KERNEL_UKI_SIGNING_KEY" > "$ukikey"
+          printf '%s\n' "$AXONWALL_KERNEL_RELEASE_SIGNING_KEY" > "$relkey"
+          ./scripts/build-libvirt-uki.sh --uki-sign-cert keys/uki-signing/uki-signing.crt --uki-sign-key "$ukikey"
+          ./scripts/sign-artifacts.sh --dir output/libvirt-uki --key "$relkey"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track2-libvirt-uki
+          path: output/libvirt-uki/*
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [build-general, build-libvirt-uki]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload to tagged release and rolling-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber -R "${GITHUB_REPOSITORY}" \
+              || gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes -R "${GITHUB_REPOSITORY}"
+          fi
+          gh release upload rolling-latest dist/* --clobber -R "${GITHUB_REPOSITORY}" \
+            || gh release create rolling-latest dist/* --prerelease --title "Rolling Latest Kernel Builds" -R "${GITHUB_REPOSITORY}"
+          gh workflow run publish-repo.yml -R "${GITHUB_REPOSITORY}"

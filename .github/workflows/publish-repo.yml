@@ -1,0 +1,47 @@
+name: Publish kernel.axonwall.com APT & UKI Repository
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install repo tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils gnupg gpgv openssl python3 xz-utils
+      - name: Build signed APT suites, catalog.json & portal
+        env:
+          AXONWALL_KERNEL_GPG_PRIVATE_KEY: ${{ secrets.AXONWALL_KERNEL_GPG_PRIVATE_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/build-kernel-repo.py \
+            --output-dir _site \
+            --github-repo "${GITHUB_REPOSITORY}"
+          size_bytes="$(du -sb _site | awk '{print $1}')"
+          echo "Generated _site size: ${size_bytes} bytes"
+          test "${size_bytes}" -lt 10485760
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

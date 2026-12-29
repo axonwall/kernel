@@ -1,0 +1,12 @@
+_site/
+output/
+.cache/
+*.deb
+*.efi
+*.cpio.gz
+*.sha256
+*.sha256.sig
+*.key
+*.pem
+__pycache__/
+*.pyc
